@@ -11,5 +11,6 @@ def test_report_repeats_the_complete_non_execution_safety_contract():
         "analysis_only": True,
         "host_activity_performed": False,
         "network_activity_performed": False,
+        "provider_network_activity_performed": False,
         "note": "Recommendations require human validation; BLACKBOX does not perform response actions.",
     }

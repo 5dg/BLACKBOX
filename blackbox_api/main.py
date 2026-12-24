@@ -6,11 +6,13 @@ from typing import Literal
 from fastapi import FastAPI, status
 from pydantic import BaseModel, Field
 
-from blackbox_api.llm_harness import LLMHarness, build_harness_from_environment
+from blackbox_api.llm_harness import LLMHarness, build_harness_from_environment, describe_error
+from blackbox_api.rules import SEVERITY_RANK, evaluate
+
+MAX_INVESTIGATIONS = 100
 
 app = FastAPI(title="BLACKBOX", version="0.1.0")
 _investigations: list[dict] = []
-_severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 llm_harness: LLMHarness | None = build_harness_from_environment()
 
 
@@ -40,12 +42,6 @@ def health() -> dict:
 @app.post("/api/investigate", status_code=status.HTTP_201_CREATED)
 def investigate(alert: InvestigationRequest) -> dict:
     """Analyze submitted telemetry without executing any host or network action."""
-    powershell_from_word = (
-        alert.process.lower() == "powershell.exe"
-        and alert.parent_process.lower() == "winword.exe"
-    )
-    suspicious_indicator = alert.network_indicator == "malicious-domain.test"
-
     investigation = {
         "alert_id": alert.alert_id,
         "source": alert.source,
@@ -54,57 +50,34 @@ def investigate(alert: InvestigationRequest) -> dict:
         "parent_process": alert.parent_process,
         "user": alert.user,
         "host": alert.host,
-        "severity": "high" if powershell_from_word else "medium",
-        "summary": (
-            "Microsoft Word spawned PowerShell."
-            if powershell_from_word
-            else f"{alert.parent_process} spawned {alert.process}."
-        ),
-        "mitre_mappings": [
-            {
-                "technique_id": "T1059.001",
-                "technique_name": "Command and Scripting Interpreter: PowerShell",
-                "confidence": "high",
-            }
-        ] if alert.process.lower() == "powershell.exe" else [],
-        "intelligence": {
-            "indicator": alert.network_indicator,
-            "reputation": "suspicious" if suspicious_indicator else "unknown",
-            "source": "deterministic-demo-catalog",
-        },
-        "risk_factors": [
-            factor
-            for factor, present in [
-                ("Unexpected process chain", powershell_from_word),
-                ("User-driven execution", powershell_from_word),
-                ("Network communication observed", bool(alert.network_indicator)),
-            ]
-            if present
-        ],
-        "confidence": 0.89 if powershell_from_word else 0.55,
+        **evaluate(alert.process, alert.parent_process, alert.network_indicator),
         "status": "open",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "safety": {
             "analysis_only": True,
             "host_activity_performed": False,
             "network_activity_performed": False,
-            "provider_network_activity_performed": bool(alert.enable_llm and llm_harness),
+            "provider_network_activity_performed": False,
             "note": "BLACKBOX analyzes submitted telemetry only; it never executes endpoint actions.",
         },
     }
-    if alert.enable_llm:
-        investigation["llm_assistance"] = (
-            llm_harness.analyze(alert.model_dump(), investigation)
-            if llm_harness
-            else {
-                "status": "disabled",
-                "provider": None,
-                "model": None,
-                "analysis": None,
-                "audit": {"reason": "No LLM provider is configured."},
-            }
+    if alert.enable_llm and llm_harness:
+        assistance = llm_harness.analyze(alert.model_dump(), investigation)
+        investigation["llm_assistance"] = assistance
+        investigation["safety"]["provider_network_activity_performed"] = (
+            assistance["audit"]["provider_requests_attempted"] > 0
         )
+    elif alert.enable_llm:
+        investigation["llm_assistance"] = {
+            "status": "disabled",
+            "provider": None,
+            "model": None,
+            "analysis": None,
+            "error": describe_error("not_configured"),
+            "audit": {"reason": "No LLM provider is configured."},
+        }
     _investigations.append(investigation)
+    del _investigations[:-MAX_INVESTIGATIONS]
     return investigation
 
 
@@ -114,9 +87,14 @@ def list_investigations() -> dict:
     items = list(reversed(_investigations))
     return {
         "total": len(items),
+        "history_limit": MAX_INVESTIGATIONS,
         "items": items,
         "summary": {
-            "high_severity": sum(item["severity"] == "high" for item in items),
+            "high_severity": sum(item["severity"] in ("high", "critical") for item in items),
+            "by_severity": {
+                severity: sum(item["severity"] == severity for item in items)
+                for severity in SEVERITY_RANK
+            },
             "open_investigations": sum(item["status"] == "open" for item in items),
             "analysis_mode": "submitted_telemetry_only",
         },
@@ -126,14 +104,13 @@ def list_investigations() -> dict:
 @app.get("/api/reports/latest")
 def latest_report() -> dict:
     """Produce an analyst-review report from stored, submitted telemetry."""
+    newest_first = list(reversed(_investigations))
     priority_alert = max(
-        _investigations,
-        key=lambda item: (_severity_rank[item["severity"]], item["created_at"]),
-        default=None,
+        newest_first, key=lambda item: SEVERITY_RANK[item["severity"]], default=None
     )
     return {
         "portfolio_status": "analyst_review_required",
-        "total_investigations": len(_investigations),
+        "total_investigations": len(newest_first),
         "priority_alert": priority_alert,
         "recommendations": [
             "Validate the process lineage against approved business activity.",
@@ -143,6 +120,9 @@ def latest_report() -> dict:
             "analysis_only": True,
             "host_activity_performed": False,
             "network_activity_performed": False,
+            "provider_network_activity_performed": any(
+                item["safety"]["provider_network_activity_performed"] for item in newest_first
+            ),
             "note": "Recommendations require human validation; BLACKBOX does not perform response actions.",
         },
     }
