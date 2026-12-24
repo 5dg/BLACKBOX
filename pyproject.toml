@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "blackbox-security-operations"
 version = "0.1.0"
-description = "A safe, AI-assisted security investigation portfolio platform"
+description = "Deterministic process-alert investigation API with an optional, bounded LLM brief"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -20,6 +20,7 @@ dependencies = [
 dev = [
   "httpx>=0.27",
   "pytest>=8",
+  "trustme>=1.2.1",
 ]
 
 [tool.pytest.ini_options]
